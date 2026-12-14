@@ -1,8 +1,7 @@
-name: "Dump Commit st19 ke st20 (Cari Penyebab Crash Video WA)"
+name: "Dump Commit st19 ke st20 (Filter Khusus File Aktif Lime)"
 
 # Taruh di repo KERNEL (Irena397/valeryn):
 #   .github/workflows/dump-st19-st20.yml
-# Jalankan dari tab Actions untuk mengunduh laporan 'st19-st20-report.txt'.
 
 on:
   workflow_dispatch:
@@ -21,64 +20,77 @@ jobs:
           ref: ${{ inputs.branch }}
           fetch-depth: 0
 
-      - name: Cari rentang commit st19 -> st20 dan filter subsistem video/memori
+      - name: Filter commit st19 -> st20 khusus subsistem aktif di lime
         run: |
           set -euo pipefail
+          ST19="233905ad26530ee133ad0ce1568436bb8774ff0d"
+          ST20="8e576a80184d9f3d49997a696107f3774f078e14"
+          RANGE="${ST19}..${ST20}"
+
           {
-            echo "=== RIWAYAT PERUBAHAN localversion-st (30 terakhir) ==="
-            git log -n 30 --format='%H %ad %s' --date=short -- localversion-st || true
+            echo "=== RENTANG: $RANGE ($(git rev-list --count "$RANGE") commit total) ==="
             echo ""
-
-            ST19_COMMIT="$(git log --format='%H' -S '-st19' -- localversion-st | tail -n 1 || true)"
-            ST20_COMMIT="$(git log --format='%H' -S '-st20' -- localversion-st | tail -n 1 || true)"
-            ST21_COMMIT="$(git log --format='%H' -S '-st21' -- localversion-st | tail -n 1 || true)"
-
-            echo "Deteksi commit:"
-            echo "  st19 : ${ST19_COMMIT:-(tidak ketemu)}"
-            echo "  st20 : ${ST20_COMMIT:-(tidak ketemu)}"
-            echo "  st21 : ${ST21_COMMIT:-(tidak ketemu)}"
-            echo ""
-
-            if [ -n "$ST19_COMMIT" ] && [ -n "$ST20_COMMIT" ]; then
-              RANGE="${ST19_COMMIT}..${ST20_COMMIT}"
-            elif [ -n "$ST19_COMMIT" ]; then
-              RANGE="${ST19_COMMIT}..HEAD"
-            else
-              RANGE="HEAD~200..HEAD"
-            fi
-
-            echo "=== RENTANG YANG DIANALISIS: $RANGE ==="
-            echo "Total commit di rentang ini: $(git rev-list --count "$RANGE")"
-            echo ""
-
-            echo "=== COMMIT SUBSISTEM VIDEO / MEMORI / IOMMU / DMA-BUF ==="
+            echo "=== 1. COMMIT DI SUBSISTEM INTI YANG AKTIF DI LIME ==="
             git log --oneline "$RANGE" -- \
-              techpack/video \
-              drivers/media \
-              drivers/dma-buf \
+              arch/arm64 \
+              drivers/android \
+              drivers/base \
+              drivers/soc/qcom \
+              drivers/clk/qcom \
               drivers/iommu \
-              drivers/gpu \
+              drivers/dma-buf \
+              drivers/media/common/videobuf2 \
+              drivers/media/v4l2-core \
+              kernel \
               mm \
-              drivers/staging/android/ion || true
+              fs/f2fs \
+              fs/ext4 \
+              fs/fuse \
+              fs/sdcardfs \
+              fs/fs-writeback.c \
+              fs/open.c \
+              fs/read_write.c \
+              fs/exec.c \
+              fs/file.c \
+              fs/pipe.c \
+              fs/splice.c \
+              fs/super.c \
+              fs/namespace.c \
+              fs/namei.c \
+              fs/inode.c \
+              fs/dcache.c \
+              fs/eventpoll.c \
+              fs/aio.c \
+              security/selinux \
+              block || true
             echo ""
 
-            echo "=== DETAIL PATCH SUBSISTEM VIDEO / DMA-BUF / IOMMU / ION ==="
+            echo "=== 2. DETAIL PATCH: drivers/android, kernel/futex, kernel/sched, fs/f2fs, fs/fuse, fs/fs-writeback, mm ==="
             git log -p "$RANGE" -- \
-              techpack/video \
-              drivers/media \
-              drivers/dma-buf \
-              drivers/iommu \
-              drivers/staging/android/ion | head -n 1500 || true
+              drivers/android \
+              kernel/futex.c \
+              kernel/sched \
+              kernel/signal.c \
+              kernel/fork.c \
+              kernel/exit.c \
+              kernel/workqueue.c \
+              fs/f2fs \
+              fs/fuse \
+              fs/fs-writeback.c \
+              fs/pipe.c \
+              fs/splice.c \
+              fs/file.c \
+              mm || true
             echo ""
 
-            echo "=== SEMUA COMMIT DI RENTANG $RANGE (RINGKAS) ==="
-            git log --oneline "$RANGE" | head -n 400 || true
-          } > st19-st20-report.txt
-          ls -lh st19-st20-report.txt
+            echo "=== 3. SISA COMMIT 401..716 (RINGKAS) ==="
+            git log --oneline "$RANGE" | tail -n +401 || true
+          } > st19-st20-lime.txt
+          ls -lh st19-st20-lime.txt
 
-      - name: Upload laporan st19-st20-report.txt
+      - name: Upload laporan st19-st20-lime.txt
         uses: actions/upload-artifact@v6
         with:
-          name: st19-st20-report
-          path: st19-st20-report.txt
+          name: st19-st20-lime
+          path: st19-st20-lime.txt
           retention-days: 7
