@@ -1,0 +1,164 @@
+name: "Merge Upstream Linux CIP (4.19) ke Branch Baru"
+
+# Taruh file ini di repo KERNEL kamu (Irena397/valeryn):
+#   .github/workflows/merge-cip-upstream.yml  (di branch default: android16)
+#
+# Aman untuk harian: workflow ini TIDAK menyentuh branch 'android16'.
+# Hasil merge selalu di-push ke branch baru (mis. android16-cip137).
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_branch:
+        description: "Branch asal di repo ini"
+        default: "android16"
+      cip_repo:
+        description: "URL repo upstream Linux CIP"
+        default: "https://git.kernel.org/pub/scm/linux/kernel/git/cip/linux-cip.git"
+      cip_tag:
+        description: "Tag CIP target (isi 'latest' untuk otomatis ambil tag v4.19.*-cip* terbaru, atau isi manual mis. v4.19.325-cip137)"
+        default: "latest"
+      target_branch:
+        description: "Nama branch baru hasil merge (isi 'auto' -> <base_branch>-<cipXXX>)"
+        default: "auto"
+      conflict_mode:
+        description: "Penanganan konflik: 'stop' (aman, hentikan & unggah laporan konflik) atau 'ours' (otomatis pilih versi Valeryn saat konflik)"
+        type: choice
+        default: "stop"
+        options:
+          - stop
+          - ours
+
+permissions:
+  contents: write
+
+jobs:
+  merge-cip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repo kernel (riwayat penuh untuk merge-base)
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.base_branch }}
+          fetch-depth: 0
+
+      - name: Tentukan tag CIP target & nama branch baru
+        id: meta
+        env:
+          CIP_REPO: ${{ inputs.cip_repo }}
+          CIP_TAG_IN: ${{ inputs.cip_tag }}
+          BASE_BR: ${{ inputs.base_branch }}
+          TARGET_IN: ${{ inputs.target_branch }}
+        run: |
+          set -euo pipefail
+          if [ "$CIP_TAG_IN" = "latest" ] || [ -z "$CIP_TAG_IN" ]; then
+            TAG="$(git ls-remote --tags --refs "$CIP_REPO" 'v4.19.*-cip*' | awk '{print $2}' | sed 's|refs/tags/||' | sort -V | tail -n 1)"
+            if [ -z "$TAG" ]; then
+              echo "::error::Gagal mendeteksi tag v4.19.*-cip* dari $CIP_REPO"
+              exit 1
+            fi
+          else
+            TAG="$CIP_TAG_IN"
+          fi
+
+          if [ "$TARGET_IN" = "auto" ] || [ -z "$TARGET_IN" ]; then
+            SHORT_TAG="$(echo "$TAG" | sed -E 's/^v[0-9]+\.[0-9]+\.[0-9]+-//')"
+            TARGET="${BASE_BR}-${SHORT_TAG}"
+          else
+            TARGET="$TARGET_IN"
+          fi
+
+          if [ "$TARGET" = "$BASE_BR" ]; then
+            echo "::error::target_branch tidak boleh sama dengan base_branch ($BASE_BR) agar branch stabil tetap aman."
+            exit 1
+          fi
+
+          echo "Tag CIP target : $TAG"
+          echo "Branch baru    : $TARGET"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "target_branch=$TARGET" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch upstream CIP & jalankan merge
+        id: do_merge
+        env:
+          CIP_REPO: ${{ inputs.cip_repo }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TARGET_BR: ${{ steps.meta.outputs.target_branch }}
+          MODE: ${{ inputs.conflict_mode }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote remove cip 2>/dev/null || true
+          git remote add cip "$CIP_REPO"
+          echo "== Mengambil tag $TAG dari $CIP_REPO =="
+          git fetch --no-tags cip "refs/tags/${TAG}:refs/tags/${TAG}"
+
+          echo "== Cek merge-base antara HEAD dan $TAG =="
+          if ! BASE_COMMIT="$(git merge-base HEAD "$TAG" 2>/dev/null)"; then
+            echo "::error::Tidak ditemukan common ancestor (unrelated histories) antara branch ini dan $TAG. Repo kemungkinan hasil import tanpa riwayat git Linux CIP."
+            exit 1
+          fi
+          echo "Common ancestor: $BASE_COMMIT"
+
+          git checkout -B "$TARGET_BR"
+
+          MERGE_OPTS=(--no-ff --no-edit)
+          if [ "$MODE" = "ours" ]; then
+            echo "::warning::Mode 'ours' aktif: baris konflik akan otomatis memilih versi Valeryn."
+            MERGE_OPTS+=(-X ours)
+          fi
+
+          set +e
+          git merge "${MERGE_OPTS[@]}" -m "Merge tag '${TAG}' into ${TARGET_BR}" "$TAG" | tee /tmp/merge.log
+          RC=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$RC" -ne 0 ]; then
+            echo "== KONFLIK TERDETEKSI =="
+            {
+              echo "=== MERGE LOG ==="
+              cat /tmp/merge.log
+              echo ""
+              echo "=== DAFTAR FILE KONFLIK ==="
+              git diff --name-only --diff-filter=U
+              echo ""
+              echo "=== DETAIL KONFLIK (git diff) ==="
+              git diff
+            } > merge-conflicts.txt
+            echo "File konflik:"
+            git diff --name-only --diff-filter=U | sed 's/^/  - /'
+            echo "::error::Merge berhenti karena ada konflik. Unduh artifact 'merge-conflicts' lalu kirim ke chat untuk dibantu selesaikan."
+            exit 1
+          fi
+
+          echo "== Merge berhasil bersih tanpa konflik =="
+          echo "File localversion sekarang:"
+          for f in localversion*; do [ -f "$f" ] && echo "  $f: $(cat "$f")"; done
+          git log -1 --stat | head -n 30
+
+      - name: Push branch hasil merge ke GitHub
+        env:
+          TARGET_BR: ${{ steps.meta.outputs.target_branch }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git push -u origin "HEAD:refs/heads/${TARGET_BR}" --force-with-lease
+          {
+            echo "### Merge Upstream CIP Selesai"
+            echo "- Tag CIP: \`${TAG}\`"
+            echo "- Branch baru: \`${TARGET_BR}\`"
+            echo "- Commit: \`$(git rev-parse --short HEAD)\`"
+            echo "- Langkah berikutnya: jalankan workflow build di repo \`Anuuu\` dengan \`kernel_ref: ${TARGET_BR}\` dan \`patch_only: true\` terlebih dahulu."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload laporan konflik (jika merge gagal)
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: merge-conflicts
+          path: merge-conflicts.txt
+          if-no-files-found: ignore
+          retention-days: 7
