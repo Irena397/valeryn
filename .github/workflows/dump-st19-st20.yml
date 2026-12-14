@@ -1,0 +1,84 @@
+name: "Dump Commit st19 ke st20 (Cari Penyebab Crash Video WA)"
+
+# Taruh di repo KERNEL (Irena397/valeryn):
+#   .github/workflows/dump-st19-st20.yml
+# Jalankan dari tab Actions untuk mengunduh laporan 'st19-st20-report.txt'.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch kernel yang mau dicek riwayat commit-nya"
+        default: "android16-cip137"
+
+jobs:
+  dump:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout riwayat penuh repo kernel
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+
+      - name: Cari rentang commit st19 -> st20 dan filter subsistem video/memori
+        run: |
+          set -euo pipefail
+          {
+            echo "=== RIWAYAT PERUBAHAN localversion-st (30 terakhir) ==="
+            git log -n 30 --format='%H %ad %s' --date=short -- localversion-st || true
+            echo ""
+
+            ST19_COMMIT="$(git log --format='%H' -S '-st19' -- localversion-st | tail -n 1 || true)"
+            ST20_COMMIT="$(git log --format='%H' -S '-st20' -- localversion-st | tail -n 1 || true)"
+            ST21_COMMIT="$(git log --format='%H' -S '-st21' -- localversion-st | tail -n 1 || true)"
+
+            echo "Deteksi commit:"
+            echo "  st19 : ${ST19_COMMIT:-(tidak ketemu)}"
+            echo "  st20 : ${ST20_COMMIT:-(tidak ketemu)}"
+            echo "  st21 : ${ST21_COMMIT:-(tidak ketemu)}"
+            echo ""
+
+            if [ -n "$ST19_COMMIT" ] && [ -n "$ST20_COMMIT" ]; then
+              RANGE="${ST19_COMMIT}..${ST20_COMMIT}"
+            elif [ -n "$ST19_COMMIT" ]; then
+              RANGE="${ST19_COMMIT}..HEAD"
+            else
+              RANGE="HEAD~200..HEAD"
+            fi
+
+            echo "=== RENTANG YANG DIANALISIS: $RANGE ==="
+            echo "Total commit di rentang ini: $(git rev-list --count "$RANGE")"
+            echo ""
+
+            echo "=== COMMIT SUBSISTEM VIDEO / MEMORI / IOMMU / DMA-BUF ==="
+            git log --oneline "$RANGE" -- \
+              techpack/video \
+              drivers/media \
+              drivers/dma-buf \
+              drivers/iommu \
+              drivers/gpu \
+              mm \
+              drivers/staging/android/ion || true
+            echo ""
+
+            echo "=== DETAIL PATCH SUBSISTEM VIDEO / DMA-BUF / IOMMU / ION ==="
+            git log -p "$RANGE" -- \
+              techpack/video \
+              drivers/media \
+              drivers/dma-buf \
+              drivers/iommu \
+              drivers/staging/android/ion | head -n 1500 || true
+            echo ""
+
+            echo "=== SEMUA COMMIT DI RENTANG $RANGE (RINGKAS) ==="
+            git log --oneline "$RANGE" | head -n 400 || true
+          } > st19-st20-report.txt
+          ls -lh st19-st20-report.txt
+
+      - name: Upload laporan st19-st20-report.txt
+        uses: actions/upload-artifact@v6
+        with:
+          name: st19-st20-report
+          path: st19-st20-report.txt
+          retention-days: 7
