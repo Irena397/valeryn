@@ -16,16 +16,17 @@ on:
         description: "URL repo upstream Linux CIP"
         default: "https://git.kernel.org/pub/scm/linux/kernel/git/cip/linux-cip.git"
       cip_tag:
-        description: "Tag CIP target (isi 'latest' untuk otomatis ambil tag v4.19.*-cip* terbaru, atau isi manual mis. v4.19.325-cip137)"
+        description: "Tag CIP target (isi 'latest' untuk otomatis ambil tag v4.19.*-cip* non-RT terbaru, atau isi manual mis. v4.19.325-cip137)"
         default: "latest"
       target_branch:
         description: "Nama branch baru hasil merge (isi 'auto' -> <base_branch>-<cipXXX>)"
         default: "auto"
       conflict_mode:
-        description: "Penanganan konflik: 'stop' (aman, hentikan & unggah laporan konflik) atau 'ours' (otomatis pilih versi Valeryn saat konflik)"
+        description: "Penanganan konflik: 'resolve-cip137' (selesaikan 25 konflik Valeryn<->cip137 secara presisi), 'stop' (hentikan & unggah laporan), atau 'ours'"
         type: choice
-        default: "stop"
+        default: "resolve-cip137"
         options:
+          - resolve-cip137
           - stop
           - ours
 
@@ -53,7 +54,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$CIP_TAG_IN" = "latest" ] || [ -z "$CIP_TAG_IN" ]; then
-            TAG="$(git ls-remote --tags --refs "$CIP_REPO" 'v4.19.*-cip*' | awk '{print $2}' | sed 's|refs/tags/||' | sort -V | tail -n 1)"
+            TAG="$(git ls-remote --tags --refs "$CIP_REPO" 'v4.19.*-cip*' | awk '{print $2}' | sed 's|refs/tags/||' | grep -E '^v4\.19\.[0-9]+-cip[0-9]+$' | sort -V | tail -n 1)"
             if [ -z "$TAG" ]; then
               echo "::error::Gagal mendeteksi tag v4.19.*-cip* dari $CIP_REPO"
               exit 1
@@ -116,6 +117,150 @@ jobs:
           RC=${PIPESTATUS[0]}
           set -e
 
+          if [ "$RC" -ne 0 ] && [ "$MODE" = "resolve-cip137" ]; then
+            echo "== Menjalankan resolver presisi untuk konflik Valeryn <-> CIP =="
+            cat > /tmp/resolve_cip137.py <<'PYEOF'
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          CONFLICT_RE = re.compile(
+              r"^<<<<<<< [^\n]*\n(.*?)^=======\n(.*?)^>>>>>>> [^\n]*\n",
+              re.M | re.S,
+          )
+
+          def get_unmerged():
+              out = subprocess.check_output(
+                  ["git", "diff", "--name-only", "--diff-filter=U"], text=True
+              )
+              return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+          def resolve_hunks(path, fn):
+              p = Path(path)
+              s = p.read_text(encoding="utf-8", errors="surrogateescape")
+              idx = [0]
+              def repl(m):
+                  idx[0] += 1
+                  return fn(idx[0], m.group(1), m.group(2))
+              s2, n = CONFLICT_RE.subn(repl, s)
+              if n == 0:
+                  raise RuntimeError(f"{path}: tidak ditemukan blok konflik")
+              for marker in ("<<<<<<< ", ">>>>>>> "):
+                  if marker in s2:
+                      raise RuntimeError(f"{path}: masih tersisa marker konflik")
+              p.write_text(s2, encoding="utf-8", errors="surrogateescape")
+              return n
+
+          OURS_ONLY = {
+              "drivers/gpu/drm/virtio/virtgpu_ioctl.c",
+              "drivers/net/ethernet/qualcomm/rmnet/rmnet_config.c",
+              "drivers/net/ethernet/qualcomm/rmnet/rmnet_map_data.c",
+              "drivers/rpmsg/qcom_glink_native.c",
+              "drivers/usb/gadget/function/f_fs.c",
+              "drivers/usb/gadget/function/rndis.c",
+              "fs/f2fs/data.c",
+              "include/linux/bpf.h",
+              "kernel/bpf/core.c",
+              "kernel/locking/lockdep.c",
+              "kernel/sched/cpufreq_schedutil.c",
+              "net/core/filter.c",
+              "net/core/lwt_bpf.c",
+              "net/sched/sch_hhf.c",
+          }
+
+          THEIRS_ONLY = {
+              "drivers/nfc/fdp/i2c.c",
+          }
+
+          CUSTOM = {
+              # Gabung errata Qualcomm (HEAD) + arm64_repeat_tlbi_list (CIP)
+              "arch/arm64/kernel/cpu_errata.c": lambda i, o, t: o + "#endif\n\n" + t,
+              # Pertahankan timestamp HEAD + tambah memset security fix dari CIP
+              "drivers/input/evdev.c": lambda i, o, t: o + "\tmemset(&ev, 0, sizeof(ev));\n",
+              # Pertahankan of_node_put (CIP) + exit_dbg_mode (HEAD)
+              "drivers/mmc/core/bus.c": lambda i, o, t: t + o,
+              # Gabung fs_context.o fs_parser.o (HEAD) + fs_types.o (CIP)
+              "fs/Makefile": lambda i, o, t: "\t\tfs_context.o fs_parser.o fs_types.o\n",
+              # Gabung android_kabi.h (HEAD) + fs_types.h (CIP)
+              "include/linux/fs.h": lambda i, o, t: o + t,
+              # Gabung ip6_ignore_linkdown (HEAD) + in6_dev_hold_safe (CIP)
+              "include/net/addrconf.h": lambda i, o, t: o.rstrip("\n") + "\n}\n\n" + t,
+              # Cek IS_ENCRYPTED (CIP) sebelum inode_lock (HEAD) agar goto bad_swap tidak leak lock
+              "mm/swapfile.c": lambda i, o, t: t + o,
+              # Pertahankan QRTR_PORT_CTRL_LEGACY (HEAD) + tambah cek size > len (CIP)
+              "net/qrtr/qrtr.c": lambda i, o, t: o.replace(
+                  "if (!size || len != ALIGN(size, 4) + hdrlen)",
+                  "if (!size || size > len || len != ALIGN(size, 4) + hdrlen)",
+              ),
+              # Pertahankan urutan mmu_seq (CIP) dengan mmap_read_unlock (HEAD)
+              "virt/kvm/arm/mmu.c": lambda i, o, t: t.replace(
+                  "up_read(&current->mm->mmap_sem);",
+                  "mmap_read_unlock(current->mm);",
+              ),
+          }
+
+          def resolve_ip6_fib():
+              p = Path("net/ipv6/ip6_fib.c")
+              def fn(i, o, t):
+                  if i == 1:
+                      # arg sudah dideklarasikan di atas, u32 s_id sudah ada di bawah
+                      return ""
+                  if i == 2:
+                      # Pertahankan blok strict_check HEAD
+                      return o
+                  if i == 3:
+                      # Label unlock di HEAD bernama out_unlock
+                      return "\t\t\t\tgoto out_unlock;\n"
+                  raise RuntimeError(f"net/ipv6/ip6_fib.c: hunk tak dikenal #{i}")
+              n = resolve_hunks(p, fn)
+              s = p.read_text(encoding="utf-8", errors="surrogateescape")
+              # Sesuaikan s_e = cb->args[1] menjadi s_id = cb->args[1] agar cocok dengan loop s_id dari CIP
+              s2, cnt = re.subn(r"\ts_e = cb->args\[1\];\n", "\ts_id = cb->args[1];\n", s, count=1)
+              if cnt != 1:
+                  raise RuntimeError("net/ipv6/ip6_fib.c: gagal mengganti s_e = cb->args[1] ke s_id")
+              p.write_text(s2, encoding="utf-8", errors="surrogateescape")
+              return n
+
+          unmerged = get_unmerged()
+          unknown = [f for f in unmerged if f not in OURS_ONLY and f not in THEIRS_ONLY and f not in CUSTOM and f != "net/ipv6/ip6_fib.c"]
+          if unknown:
+              print("File konflik tak dikenal (di luar daftar 25 file terverifikasi):")
+              for f in unknown:
+                  print("  -", f)
+              sys.exit(2)
+
+          for f in unmerged:
+              if f in OURS_ONLY:
+                  n = resolve_hunks(f, lambda i, o, t: o)
+                  print(f"  OURS    {f} ({n} hunk)")
+              elif f in THEIRS_ONLY:
+                  n = resolve_hunks(f, lambda i, o, t: t)
+                  print(f"  THEIRS  {f} ({n} hunk)")
+              elif f == "net/ipv6/ip6_fib.c":
+                  n = resolve_ip6_fib()
+                  print(f"  CUSTOM  {f} ({n} hunk)")
+              else:
+                  n = resolve_hunks(f, CUSTOM[f])
+                  print(f"  CUSTOM  {f} ({n} hunk)")
+
+          subprocess.check_call(["git", "add"] + unmerged)
+          rem = get_unmerged()
+          if rem:
+              print("Masih ada file unmerged:", rem)
+              sys.exit(1)
+          print(f"Semua {len(unmerged)} file konflik berhasil diselesaikan dengan bersih.")
+          PYEOF
+            set +e
+            python3 /tmp/resolve_cip137.py
+            RRC=$?
+            set -e
+            if [ "$RRC" -eq 0 ]; then
+              git commit --no-edit
+              RC=0
+            fi
+          fi
+
           if [ "$RC" -ne 0 ]; then
             echo "== KONFLIK TERDETEKSI =="
             {
@@ -134,10 +279,10 @@ jobs:
             exit 1
           fi
 
-          echo "== Merge berhasil bersih tanpa konflik =="
+          echo "== Merge berhasil bersih =="
           echo "File localversion sekarang:"
           for f in localversion*; do [ -f "$f" ] && echo "  $f: $(cat "$f")"; done
-          git log -1 --stat | head -n 30
+          git log -1 --stat | head -n 40
 
       - name: Push branch hasil merge ke GitHub
         env:
