@@ -1,0 +1,197 @@
+name: "Merge ST20 / ST19 (Benar-Benar Tanpa ST21)"
+
+# Taruh di repo KERNEL (Irena397/valeryn):
+#   .github/workflows/merge-st20.yml
+#
+# Tujuan:
+#   Merge commit upstream tepat di -st20 (atau -st19) dari riwayat lokal repo,
+#   TANPA membawa commit -st21 (karena tag v4.19.325-cip137 ternyata sudah berisi -st21).
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Branch base stabil (st18)"
+        required: true
+        default: "android16"
+      st_target:
+        description: "Target versi -st yang mau diuji"
+        required: true
+        type: choice
+        default: "st20"
+        options:
+          - st20
+          - st19
+
+permissions:
+  contents: write
+
+jobs:
+  merge:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo kernel (riwayat penuh)
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.base_ref }}
+          fetch-depth: 0
+
+      - name: Merge commit target (st20/st19) dengan resolusi presisi
+        env:
+          ST_TARGET: ${{ inputs.st_target }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          if [ "$ST_TARGET" = "st20" ]; then
+            COMMIT="8e576a80184d9f3d49997a696107f3774f078e14"
+            TARGET="android16-st20"
+          else
+            COMMIT="233905ad26530ee133ad0ce1568436bb8774ff0d"
+            TARGET="android16-st19"
+          fi
+
+          # Pastikan commit target ada di objek lokal (dari origin/android16-cip137)
+          if ! git cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
+            echo "::error::Commit $COMMIT tidak ada di objek lokal. Pastikan branch android16-cip137 masih ada di repo."
+            exit 1
+          fi
+
+          echo "Target commit : $COMMIT ($(git show "${COMMIT}:localversion-st" 2>/dev/null || true))"
+          echo "Target branch : $TARGET"
+
+          git checkout -B "$TARGET"
+
+          set +e
+          git merge --no-commit --no-ff "$COMMIT" > /tmp/merge.log 2>&1
+          RC=$?
+          set -e
+          cat /tmp/merge.log
+
+          if [ "$RC" -ne 0 ]; then
+            python3 - <<'PYEOF'
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          CONFLICT_RE = re.compile(
+              r"^<<<<<<< [^\n]*\n(.*?)^=======\n(.*?)^>>>>>>> [^\n]*\n",
+              re.M | re.S,
+          )
+
+          def resolve_file(path, fn):
+              p = Path(path)
+              s = p.read_text(encoding="utf-8", errors="surrogateescape")
+              count = 0
+              def repl(m):
+                  nonlocal count
+                  count += 1
+                  return fn(m.group(1), m.group(2), count)
+              s2 = CONFLICT_RE.sub(repl, s)
+              if "<<<<<<< " in s2 or ">>>>>>> " in s2:
+                  raise RuntimeError(f"Sisa marker konflik di {path}")
+              p.write_text(s2, encoding="utf-8", errors="surrogateescape")
+              subprocess.run(["git", "add", path], check=True)
+              print(f"  RESOLVED {path} ({count} hunk)")
+
+          OURS_ONLY = {
+              "drivers/gpu/drm/virtio/virtgpu_ioctl.c",
+              "drivers/net/ethernet/qualcomm/rmnet/rmnet_config.c",
+              "drivers/net/ethernet/qualcomm/rmnet/rmnet_map_data.c",
+              "drivers/rpmsg/qcom_glink_native.c",
+              "drivers/usb/gadget/function/f_fs.c",
+              "drivers/usb/gadget/function/rndis.c",
+              "include/linux/bpf.h",
+              "kernel/bpf/core.c",
+              "kernel/locking/lockdep.c",
+              "kernel/sched/cpufreq_schedutil.c",
+              "net/core/filter.c",
+              "net/core/lwt_bpf.c",
+              "net/sched/sch_hhf.c",
+          }
+
+          THEIRS_ONLY = {
+              "drivers/nfc/fdp/i2c.c",
+          }
+
+          CUSTOM = {
+              "arch/arm64/kernel/cpu_errata.c": lambda o, t, i: o + "#endif\n\n" + t,
+              "drivers/input/evdev.c": lambda o, t, i: "\tmemset(&ev, 0, sizeof(ev));\n",
+              "drivers/mmc/core/bus.c": lambda o, t, i: t + o,
+              "fs/Makefile": lambda o, t, i: "\t\tfs_context.o fs_parser.o fs_types.o\n",
+              "fs/f2fs/data.c": lambda o, t, i: "\t\tclear_page_private_gcing(page);\n",
+              "include/linux/fs.h": lambda o, t, i: o + t,
+              "include/net/addrconf.h": lambda o, t, i: o + "}\n\n" + t.replace("}\n", "", 1) if o.rstrip().endswith("}") else o + "\n" + t,
+              "mm/swapfile.c": lambda o, t, i: t + o,
+              "net/qrtr/qrtr.c": lambda o, t, i: (
+                  "\tif (cb->dst_port == QRTR_PORT_CTRL_LEGACY)\n"
+                  "\t\tcb->dst_port = QRTR_PORT_CTRL;\n\n"
+                  "\tif (!size || size > len || len != ALIGN(size, 4) + hdrlen)\n"
+              ),
+              "virt/kvm/arm/mmu.c": lambda o, t, i: t.replace("up_read(&current->mm->mmap_sem);", "mmap_read_unlock(current->mm);"),
+          }
+
+          unmerged = subprocess.check_output(
+              ["git", "diff", "--name-only", "--diff-filter=U"], text=True
+          ).splitlines()
+          print(f"Total file konflik: {len(unmerged)}")
+
+          for f in unmerged:
+              if f in OURS_ONLY:
+                  resolve_file(f, lambda o, t, i: o)
+              elif f in THEIRS_ONLY:
+                  resolve_file(f, lambda o, t, i: t)
+              elif f in CUSTOM:
+                  resolve_file(f, CUSTOM[f])
+              elif f == "net/ipv6/ip6_fib.c":
+                  def fix_ip6(o, t, i):
+                      if "rt6_rtnl_dump_arg" in t:
+                          return ""
+                      if "cb->strict_check" in o:
+                          return o
+                      if "goto out_unlock" in o or "goto out;" in t:
+                          return "\t\t\t\tgoto out_unlock;\n"
+                      return o
+                  resolve_file(f, fix_ip6)
+                  p = Path(f)
+                  s = p.read_text(encoding="utf-8", errors="surrogateescape")
+                  s = s.replace("\ts_e = cb->args[1];\n", "\ts_id = cb->args[1];\n", 1)
+                  p.write_text(s, encoding="utf-8", errors="surrogateescape")
+                  subprocess.run(["git", "add", f], check=True)
+              else:
+                  print(f"::error::Konflik tak dikenal: {f}")
+                  sys.exit(1)
+
+          p_addr = Path("include/net/addrconf.h")
+          if p_addr.exists():
+              s_addr = p_addr.read_text(encoding="utf-8", errors="surrogateescape")
+              bad = "return !!idev->cnf.ignore_routes_with_linkdown;\n\nstatic inline bool in6_dev_hold_safe"
+              good = "return !!idev->cnf.ignore_routes_with_linkdown;\n}\n\nstatic inline bool in6_dev_hold_safe"
+              if bad in s_addr:
+                  s_addr = s_addr.replace(bad, good, 1)
+                  p_addr.write_text(s_addr, encoding="utf-8", errors="surrogateescape")
+                  subprocess.run(["git", "add", str(p_addr)], check=True)
+          PYEOF
+          fi
+
+          # Revert 1 baris fs/fuse/dev.c jika patch st20 ikut masuk
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          import subprocess
+          p = Path("fs/fuse/dev.c")
+          s = p.read_text(encoding="utf-8", errors="surrogateescape")
+          old = "\tcs->nr_segs++;\n\tcs->len = 0;\n\n\treturn lock_request(cs->req);"
+          new = "\tcs->nr_segs++;\n\tcs->len = 0;\n\n\treturn 0;"
+          if old in s:
+              p.write_text(s.replace(old, new, 1), encoding="utf-8", errors="surrogateescape")
+              subprocess.run(["git", "add", str(p)], check=True)
+              print("  REVERTED fs/fuse/dev.c (fuse_ref_page -> return 0)")
+          PYEOF
+
+          git commit -m "Merge upstream ${ST_TARGET} (${COMMIT:0:12}) + fix F2FS & FUSE"
+          echo "localversion-cip: $(cat localversion-cip 2>/dev/null || echo '(tidak ada)')"
+          echo "localversion-st : $(cat localversion-st 2>/dev/null || echo '(tidak ada)')"
+          git push --force-with-lease origin "HEAD:refs/heads/${TARGET}" || git push --force origin "HEAD:refs/heads/${TARGET}"
+          echo "Berhasil push ke branch: $TARGET"
