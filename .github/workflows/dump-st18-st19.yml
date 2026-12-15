@@ -21,36 +21,24 @@ jobs:
           ref: ${{ inputs.branch }}
           fetch-depth: 0
 
-      - name: Cari batas st18 -> st19 dan filter subsistem aktif di lime
+      - name: Filter commit st18 -> st19 langsung dari riwayat lokal repo
         run: |
           set -euo pipefail
-          CIP_URL="https://git.kernel.org/pub/scm/linux/kernel/git/cip/linux-cip.git"
-          git remote remove cip 2>/dev/null || true
-          git remote add cip "$CIP_URL"
+          # Commit localversion-st sudah ada di riwayat branch android16-cip137
+          ST18="3a7041aa401f40337db549ff1884dfed2c802715"
+          ST19="233905ad26530ee133ad0ce1568436bb8774ff0d"
 
-          # Ambil daftar tag st18 & st19 dari upstream linux-cip
-          ST18_TAG="$(git ls-remote --tags --refs "$CIP_URL" 'refs/tags/v4.19.*-st18' | awk '{print $2}' | sed 's|refs/tags/||' | sort -V | tail -n1)"
-          ST19_TAG="$(git ls-remote --tags --refs "$CIP_URL" 'refs/tags/v4.19.*-st19' | awk '{print $2}' | sed 's|refs/tags/||' | sort -V | tail -n1)"
+          # Verifikasi isi localversion-st di kedua commit
+          echo "Cek ST18 ($ST18): $(git show "${ST18}:localversion-st" 2>/dev/null || echo 'tidak ketemu')"
+          echo "Cek ST19 ($ST19): $(git show "${ST19}:localversion-st" 2>/dev/null || echo 'tidak ketemu')"
 
-          echo "ST18_TAG: ${ST18_TAG:-(tidak ketemu)}"
-          echo "ST19_TAG: ${ST19_TAG:-(tidak ketemu)}"
-
-          git fetch --no-tags cip "refs/tags/${ST18_TAG}:refs/tags/${ST18_TAG}" "refs/tags/${ST19_TAG}:refs/tags/${ST19_TAG}"
-
-          ST18="$(git rev-parse "${ST18_TAG}^{commit}")"
-          ST19="$(git rev-parse "${ST19_TAG}^{commit}")"
           RANGE="${ST18}..${ST19}"
 
           {
-            echo "=== TAG UPSTREAM ==="
-            echo "ST18: $ST18_TAG ($ST18)"
-            echo "ST19: $ST19_TAG ($ST19)"
+            echo "=== RENTANG LOKAL (TANPA FETCH EKSTERNAL) ==="
+            echo "ST18: $ST18 ($(git show "${ST18}:localversion-st" 2>/dev/null || true)) - $(git log -1 --format='%ad %s' --date=short "$ST18")"
+            echo "ST19: $ST19 ($(git show "${ST19}:localversion-st" 2>/dev/null || true)) - $(git log -1 --format='%ad %s' --date=short "$ST19")"
             echo "TOTAL COMMIT: $(git rev-list --count "$RANGE")"
-            echo ""
-
-            echo "=== DAFTAR TAG CIP MURNI TERBARU (UNTUK CEK APAKAH ADA CIP > ST18) ==="
-            git ls-remote --tags --refs "$CIP_URL" 'refs/tags/v4.19.325-cip*' \
-              | awk '{print $2}' | sed 's|refs/tags/||' | sort -V | tail -n 20
             echo ""
 
             echo "=== 1. COMMIT DI SUBSISTEM INTI YANG AKTIF DI LIME (st18 -> st19) ==="
@@ -91,7 +79,21 @@ jobs:
               block || true
             echo ""
 
-            echo "=== 2. RINGKAS SEMUA COMMIT st18 -> st19 (MAX 500 BARIS) ==="
+            echo "=== 2. DETAIL PATCH: drivers/android, fs/fuse, fs/f2fs, fs/pipe, fs/splice, mm, kernel/futex, kernel/sched, net/unix, net/core ==="
+            git log -p "$RANGE" -- \
+              drivers/android \
+              fs/fuse \
+              fs/f2fs \
+              fs/pipe.c \
+              fs/splice.c \
+              fs/file.c \
+              kernel/futex.c \
+              kernel/sched \
+              mm \
+              net/unix | head -n 2000 || true
+            echo ""
+
+            echo "=== 3. RINGKAS SEMUA COMMIT st18 -> st19 (MAX 500 BARIS) ==="
             git log --oneline "$RANGE" | head -n 500 || true
           } > st18-st19-lime.txt
           ls -lh st18-st19-lime.txt
